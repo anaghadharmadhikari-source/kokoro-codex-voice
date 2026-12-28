@@ -14,7 +14,13 @@ AI_API_KEY=your_groq_key_here
 AI_MODEL=openai/gpt-oss-20b
 ```
 
-*(Or use Google Gemini's free tier from [Google AI Studio](https://aistudio.google.com/): `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai` and `AI_MODEL=gemini-4-hydrogen`.)*
+*(Or use Google Gemini's free tier from [Google AI Studio](https://aistudio.google.com/) — recommended for new `AQ.` keys:)*
+
+```env
+AI_PROVIDER=gemini
+AI_API_KEY=your_gemini_key_here
+AI_MODEL=gemini-4-hydrogen
+```
 
 **100% Offline Local AI (Ollama):**
 

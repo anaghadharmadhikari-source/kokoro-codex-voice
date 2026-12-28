@@ -657,6 +657,13 @@ class AIBrain:
                     return name
         return available[0]
 
+    def _is_native_gemini(self) -> bool:
+        if self.provider == "gemini":
+            return True
+        if "generativelanguage.googleapis.com" in self.base_url and self.api_key.startswith("AQ."):
+            return True
+        return False
+
     def status(self, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
         if not force_refresh and (now - self._last_status_time) < 2.5:
@@ -681,6 +688,13 @@ class AIBrain:
                     "available_models": [],
                     "base_url": self.base_url,
                 }
+        elif self._is_native_gemini():
+            st = {
+                "provider": "gemini",
+                "connected": bool(self.api_key),
+                "active_model": self.configured_model or "gemini-4-hydrogen",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+            }
         else:
             st = {
                 "provider": self.provider,
@@ -697,6 +711,56 @@ class AIBrain:
         with self._lock:
             self._history.clear()
 
+    def _ask_native_gemini(self, msg: str, model: str) -> str:
+        """Call Gemini's native generateContent API using x-goog-api-key (required for AQ. keys)."""
+        with self._lock:
+            contents: list[dict[str, Any]] = []
+            for turn in self._history[-MAX_HISTORY_MESSAGES:]:
+                role = "model" if turn["role"] == "assistant" else "user"
+                contents.append({"role": role, "parts": [{"text": turn["content"]}]})
+            contents.append({"role": "user", "parts": [{"text": msg}]})
+
+        payload = json.dumps(
+            {
+                "systemInstruction": {"parts": [{"text": self.system_prompt}]},
+                "contents": contents,
+                "generationConfig": {"temperature": 0.6},
+            }
+        ).encode("utf-8")
+
+        base = self.base_url
+        if "generativelanguage.googleapis.com" in base:
+            parsed = urllib.parse.urlparse(base)
+            base = f"{parsed.scheme}://{parsed.netloc}/v1beta"
+        elif not base:
+            base = "https://generativelanguage.googleapis.com/v1beta"
+        url = f"{base}/models/{urllib.parse.quote(model, safe='.-_')}:generateContent"
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+            "User-Agent": "jarvis-voice/1.0",
+        }
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"Gemini HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Could not reach Gemini at {url}: {exc.reason}") from exc
+
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Gemini returned no candidates.")
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        texts = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text")]
+        reply = "\n".join(texts).strip()
+        if not reply:
+            raise RuntimeError("Gemini returned an empty reply.")
+        return reply
+
     def ask(self, user_message: str) -> tuple[str, str]:
         """Send a user turn to the AI backend and return (reply_text, model_used)."""
         msg = user_message.strip()
@@ -709,7 +773,7 @@ class AIBrain:
                 raise RuntimeError(
                     "Local AI (Ollama) is not running or has no model pulled yet. "
                     "In PowerShell, install Ollama (winget install Ollama.Ollama) and run: "
-                    "ollama pull llama3.2:3b"
+                    "ollama pull qwen2.5:0.5b"
                 )
             model = str(st["active_model"])
         else:
@@ -718,6 +782,15 @@ class AIBrain:
                     f"AI_API_KEY is missing for provider '{self.provider}'. "
                     "Set AI_PROVIDER=ollama to use free local AI, or add AI_API_KEY to C:\\kokoro\\.env."
                 )
+            if self._is_native_gemini():
+                model = self.configured_model or "gemini-4-hydrogen"
+                reply = self._ask_native_gemini(msg, model)
+                with self._lock:
+                    self._history.append({"role": "user", "content": msg})
+                    self._history.append({"role": "assistant", "content": reply})
+                    if len(self._history) > MAX_HISTORY_MESSAGES:
+                        self._history = self._history[-MAX_HISTORY_MESSAGES:]
+                return reply, model
             model = self.configured_model or DEFAULT_OPENAI_MODEL
 
         with self._lock:
@@ -1049,6 +1122,9 @@ def build_default_brain(
     if prov == "ollama":
         url = base_url or os.environ.get("AI_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
         mdl = model or os.environ.get("AI_MODEL") or DEFAULT_OLLAMA_MODEL
+    elif prov == "gemini":
+        url = base_url or os.environ.get("AI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta"
+        mdl = model or os.environ.get("AI_MODEL") or "gemini-4-hydrogen"
     else:
         url = base_url or os.environ.get("AI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
         mdl = model or os.environ.get("AI_MODEL") or DEFAULT_OPENAI_MODEL
