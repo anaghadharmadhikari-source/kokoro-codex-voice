@@ -35,7 +35,7 @@ Write-Host "Using Python: $PyExe $($PyArgs -join ' ')"
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 
 # Copy project files into C:\kokoro if run from another folder.
-foreach ($file in @("codex_voice.py", "start_voice.bat", "requirements.txt")) {
+foreach ($file in @("codex_voice.py", "jarvis_voice.py", "start_voice.bat", "start_jarvis_voice.bat", "start_clipboard_voice.bat", "requirements.txt")) {
     $src = Join-Path $ScriptDir $file
     $dst = Join-Path $TargetDir $file
     if ((Test-Path $src) -and ($src -ne $dst)) {

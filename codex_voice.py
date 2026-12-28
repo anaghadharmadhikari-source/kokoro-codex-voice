@@ -461,6 +461,13 @@ class KokoroSpeaker:
         self.pipeline = KPipeline(lang_code=lang_code)
         print("[JARVIS] Voice engine ready.", flush=True)
 
+    def stop(self) -> None:
+        """Stop active sounddevice playback immediately."""
+        try:
+            self._sd.stop()
+        except Exception:
+            pass
+
     def _to_numpy(self, audio: Any) -> Any:
         if hasattr(audio, "detach"):
             arr = audio.detach().cpu().numpy()
@@ -468,9 +475,11 @@ class KokoroSpeaker:
             arr = self._np.asarray(audio)
         return self._np.asarray(arr, dtype=self._np.float32).squeeze()
 
-    def speak(self, text: str, force: bool = False) -> bool:
+    def speak(self, text: str, force: bool = False, cancel_event: Any = None) -> bool:
         """Synthesize and play text live. Returns True if audio played."""
         if not text:
+            return False
+        if cancel_event is not None and cancel_event.is_set():
             return False
         if not force and not is_tts_enabled(self.toggle_file):
             print("[JARVIS] Muted (tts_enabled.txt is off). Skipping reply.", flush=True)
@@ -479,15 +488,23 @@ class KokoroSpeaker:
         played_any = False
         paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
         for para in paragraphs:
+            if cancel_event is not None and cancel_event.is_set():
+                self.stop()
+                print("[JARVIS] Speech cancelled.", flush=True)
+                return played_any
             if not force and not is_tts_enabled(self.toggle_file):
-                self._sd.stop()
+                self.stop()
                 print("[JARVIS] Muted mid-reply. Stopped playback.", flush=True)
                 return played_any
 
             generator = self.pipeline(para, voice=self.voice, speed=self.speed)
             for _graphemes, _phonemes, audio in generator:
+                if cancel_event is not None and cancel_event.is_set():
+                    self.stop()
+                    print("[JARVIS] Speech cancelled.", flush=True)
+                    return played_any
                 if not force and not is_tts_enabled(self.toggle_file):
-                    self._sd.stop()
+                    self.stop()
                     print("[JARVIS] Muted mid-reply. Stopped playback.", flush=True)
                     return played_any
 
@@ -501,12 +518,16 @@ class KokoroSpeaker:
                 played_any = True
 
                 # Poll briefly while audio plays so flipping tts_enabled.txt to 'off'
-                # silences playback right away without closing the window.
+                # or calling stop() silences playback right away without closing the window.
                 duration = float(samples.shape[0]) / float(self.sample_rate)
                 deadline = time.monotonic() + duration + 0.05
                 while time.monotonic() < deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self.stop()
+                        print("[JARVIS] Speech cancelled.", flush=True)
+                        return played_any
                     if not force and not is_tts_enabled(self.toggle_file):
-                        self._sd.stop()
+                        self.stop()
                         print("[JARVIS] Muted mid-reply. Stopped playback.", flush=True)
                         return played_any
                     time.sleep(0.08)
