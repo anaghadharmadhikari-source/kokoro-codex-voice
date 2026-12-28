@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Universal local Kokoro TTS server & optional clipboard reader for any AI.
+"""Local J.A.R.V.I.S. Voice Assistant & Kokoro TTS Server (bm_george).
 
-Works without Codex by providing:
-  1. A local HTTP API at http://127.0.0.1:8787 (with CORS enabled for local web apps
-     like http://127.0.0.1:5173/) supporting:
-       - GET  /          Minimal browser control console (type/paste text, Speak, Stop, Mute)
-       - GET  /health    JSON status (voice, muted, speaking, queue_size)
-       - POST /speak     JSON {"text": "..."} or plain text body -> queued & spoken live
-       - POST /stop      Interrupt current playback and clear queued items
-       - POST /mute      JSON {"muted": true|false} (or omit to toggle) -> updates tts_enabled.txt
-  2. Optional Windows clipboard watcher (--clipboard) so copying any AI reply reads it aloud.
-  3. One-shot speech (--say "Hello, sir.").
+Gives you real two-way voice conversation with zero extra pip installs:
+  1. Open http://127.0.0.1:8787/ in Chrome or Edge on Windows.
+  2. Click the microphone button and speak (free browser Web Speech API).
+  3. Sends your words to local Ollama (free, unlimited, default http://127.0.0.1:11434/v1)
+     or any OpenAI-compatible API configured in C:\\kokoro\\.env.
+  4. Speaks the reply right back using Kokoro TTS (bm_george) via live sounddevice output.
 
-Zero extra Python packages required beyond what setup_windows.ps1 already installed.
+HTTP API (CORS enabled for local web apps like http://127.0.0.1:5173/):
+  - GET  /          JARVIS Voice Assistant web console (talk, chat, speak, stop, mute)
+  - GET  /health    JSON status (voice, muted, speaking, queue_size, ai)
+  - POST /chat      JSON {"message": "...", "speak": true} -> AI reply + Kokoro playback
+  - POST /reset     Clear conversation history
+  - POST /speak     JSON {"text": "..."} or plain text -> speak directly via Kokoro
+  - POST /stop      Interrupt current playback and clear queue
+  - POST /mute      JSON {"muted": true|false} (or omit to toggle) -> updates tts_enabled.txt
+
+Also supports:
+  - --clipboard     Watch Windows clipboard and speak newly copied text
+  - --say "..."     Speak one phrase and exit
+  - --dry-run       Run without loading Kokoro or playing audio
 """
 
 from __future__ import annotations
@@ -23,9 +31,12 @@ import hashlib
 import json
 import os
 import queue
-import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -43,93 +54,515 @@ from codex_voice import (
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+DEFAULT_AI_PROVIDER = "ollama"
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
+DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_SYSTEM_PROMPT = (
+    "You are J.A.R.V.I.S., a calm, sharp, helpful British AI assistant. "
+    "Occasionally address the user as 'sir' naturally, without overdoing it. "
+    "Your replies will be read aloud, so respond in concise, natural spoken English "
+    "(usually 1 to 3 sentences) without markdown formatting, URLs, or large code blocks "
+    "unless the user explicitly asks for them."
+)
 MAX_BODY_BYTES = 1_000_000
+MAX_HISTORY_MESSAGES = 20
 
 _CONTROL_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>JARVIS Voice Console</title>
+  <title>J.A.R.V.I.S. Voice Assistant</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, -apple-system, Segoe UI, sans-serif; }
-    body { margin: 0; background: #0a0f18; color: #e6eefb; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
-    .card { width: 100%; max-width: 640px; background: #111927; border: 1px solid #22324d; border-radius: 14px; padding: 22px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
-    h1 { margin: 0 0 6px; font-size: 20px; letter-spacing: .04em; color: #7dd3fc; }
-    .sub { margin: 0 0 16px; font-size: 13px; color: #94a3b8; }
-    .status { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; font-size: 13px; }
-    .pill { padding: 4px 10px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; }
-    .pill.on { border-color: #22c55e; color: #86efac; }
-    .pill.off { border-color: #ef4444; color: #fca5a5; }
-    textarea { width: 100%; min-height: 140px; box-sizing: border-box; background: #0b1220; color: #f1f5f9; border: 1px solid #334155; border-radius: 10px; padding: 12px; font-size: 14px; resize: vertical; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-    button { cursor: pointer; border: 1px solid #334155; border-radius: 9px; padding: 9px 16px; font-weight: 600; font-size: 14px; background: #1e293b; color: #f8fafc; }
-    button.primary { background: #0284c7; border-color: #38bdf8; }
-    button.danger { background: #7f1d1d; border-color: #ef4444; }
-    button:hover { filter: brightness(1.1); }
-    .msg { margin-top: 10px; font-size: 12px; color: #94a3b8; min-height: 18px; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #0f2038 0%, #070b12 58%, #04070c 100%);
+      color: #e6eefb;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .app {
+      width: 100%;
+      max-width: 720px;
+      background: rgba(13, 21, 34, 0.92);
+      border: 1px solid #1e3a5f;
+      border-radius: 18px;
+      padding: 22px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 20px; letter-spacing: 0.14em; color: #7dd3fc; }
+    .sub { margin: 2px 0 0; font-size: 12px; color: #94a3b8; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #132033;
+      border: 1px solid #2b4162;
+      color: #cbd5e1;
+    }
+    .pill.ok { border-color: #22c55e; color: #86efac; }
+    .pill.warn { border-color: #f59e0b; color: #fcd34d; }
+    .pill.err { border-color: #ef4444; color: #fca5a5; }
+    .pill.active { border-color: #38bdf8; color: #7dd3fc; }
+
+    .orb-zone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 18px 10px 14px;
+      gap: 12px;
+    }
+    .orb {
+      width: 124px;
+      height: 124px;
+      border-radius: 50%;
+      border: 3px solid #38bdf8;
+      background: radial-gradient(circle, rgba(56,189,248,0.28) 0%, rgba(14,116,144,0.16) 55%, rgba(7,15,28,0.95) 100%);
+      color: #e0f2fe;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      cursor: pointer;
+      box-shadow: 0 0 28px rgba(56, 189, 248, 0.35), inset 0 0 24px rgba(56, 189, 248, 0.25);
+      transition: transform 0.15s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 8px;
+    }
+    .orb:hover { transform: scale(1.04); }
+    .orb.listening {
+      border-color: #22c55e;
+      box-shadow: 0 0 38px rgba(34, 197, 94, 0.6), inset 0 0 28px rgba(34, 197, 94, 0.35);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+    .orb.thinking {
+      border-color: #f59e0b;
+      box-shadow: 0 0 36px rgba(245, 158, 11, 0.5), inset 0 0 24px rgba(245, 158, 11, 0.3);
+    }
+    .orb.speaking {
+      border-color: #a855f7;
+      box-shadow: 0 0 38px rgba(168, 85, 247, 0.55), inset 0 0 26px rgba(168, 85, 247, 0.3);
+      animation: pulse 1.5s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
+    .orb-hint { font-size: 13px; color: #94a3b8; text-align: center; min-height: 18px; }
+    .live-transcript {
+      font-size: 13px;
+      color: #7dd3fc;
+      min-height: 18px;
+      text-align: center;
+      max-width: 90%;
+    }
+    .options {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 14px;
+      font-size: 13px;
+      color: #cbd5e1;
+      margin-bottom: 12px;
+    }
+    .options label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+
+    .chat {
+      background: #080f1a;
+      border: 1px solid #1e2d44;
+      border-radius: 12px;
+      padding: 12px;
+      height: 230px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .msg {
+      padding: 9px 12px;
+      border-radius: 10px;
+      max-width: 88%;
+      font-size: 14px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+    .msg.user { align-self: flex-end; background: #0c4a6e; border: 1px solid #0284c7; }
+    .msg.assistant { align-self: flex-start; background: #142033; border: 1px solid #2b4162; }
+    .msg.system { align-self: center; background: #1f1720; border: 1px solid #7f1d1d; color: #fecaca; font-size: 12px; max-width: 100%; }
+    .msg .who { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #93c5fd; margin-bottom: 3px; }
+
+    .composer { display: flex; gap: 8px; flex-wrap: wrap; }
+    input[type="text"] {
+      flex: 1 1 260px;
+      background: #0b1220;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    button.btn {
+      cursor: pointer;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-weight: 600;
+      font-size: 13px;
+      background: #1e293b;
+      color: #f8fafc;
+    }
+    button.btn.primary { background: #0284c7; border-color: #38bdf8; }
+    button.btn.danger { background: #7f1d1d; border-color: #ef4444; }
+    button.btn:hover { filter: brightness(1.1); }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; justify-content: space-between; align-items: center; }
+    .banner {
+      display: none;
+      margin-bottom: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid #b45309;
+      background: rgba(120, 53, 15, 0.25);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.5;
+    }
     code { color: #7dd3fc; }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>JARVIS VOICE CONSOLE</h1>
-    <p class="sub">Local Kokoro TTS (<code>bm_george</code>) &mdash; works with any AI via <code>POST /speak</code> or clipboard mode.</p>
-    <div class="status">
-      <span id="mutePill" class="pill">Checking...</span>
-      <span id="speakPill" class="pill">Idle</span>
-      <span id="queuePill" class="pill">Queue: 0</span>
+  <div class="app">
+    <div class="header">
+      <div>
+        <h1>J.A.R.V.I.S.</h1>
+        <div class="sub">Voice Assistant &bull; Kokoro <code>bm_george</code></div>
+      </div>
+      <div class="pills">
+        <span id="aiPill" class="pill">AI: checking...</span>
+        <span id="mutePill" class="pill">Voice: ...</span>
+        <span id="speakPill" class="pill">Idle</span>
+      </div>
     </div>
-    <textarea id="text" placeholder="Paste any AI reply here (markdown, code, URLs, and diffs are stripped automatically)..."></textarea>
-    <div class="row">
-      <button class="primary" onclick="speak()">Speak</button>
-      <button class="danger" onclick="stopSpeech()">Stop</button>
-      <button id="muteBtn" onclick="toggleMute()">Toggle Mute</button>
+
+    <div id="banner" class="banner"></div>
+
+    <div class="orb-zone">
+      <button id="orb" class="orb" onclick="toggleListen()">TAP TO<br>TALK</button>
+      <div id="orbHint" class="orb-hint">Click the orb and speak in Chrome or Edge.</div>
+      <div id="liveText" class="live-transcript"></div>
     </div>
-    <div id="msg" class="msg"></div>
+
+    <div class="options">
+      <label><input type="checkbox" id="handsFree"> Hands-free conversation loop</label>
+    </div>
+
+    <div id="chat" class="chat"></div>
+
+    <div class="composer">
+      <input id="input" type="text" placeholder="Or type a question for J.A.R.V.I.S. and press Enter..." onkeydown="if(event.key==='Enter') sendText()">
+      <button class="btn primary" onclick="sendText()">Ask JARVIS</button>
+      <button class="btn" onclick="speakOnly()" title="Read the typed text directly without AI">Read Aloud</button>
+    </div>
+
+    <div class="toolbar">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn danger" onclick="stopSpeech()">Stop</button>
+        <button id="muteBtn" class="btn" onclick="toggleMute()">Mute</button>
+        <button class="btn" onclick="clearChat()">Clear Chat</button>
+      </div>
+      <span id="micNote" style="font-size:12px;color:#94a3b8;"></span>
+    </div>
   </div>
+
   <script>
-    async function refresh() {
-      try {
-        const r = await fetch('/health');
-        const d = await r.json();
-        const mp = document.getElementById('mutePill');
-        mp.textContent = d.muted ? 'Muted' : 'Voice ON';
-        mp.className = 'pill ' + (d.muted ? 'off' : 'on');
-        document.getElementById('muteBtn').textContent = d.muted ? 'Unmute' : 'Mute';
-        document.getElementById('speakPill').textContent = d.speaking ? 'Speaking...' : 'Idle';
-        document.getElementById('queuePill').textContent = 'Queue: ' + d.queue_size;
-      } catch (e) {
-        document.getElementById('msg').textContent = 'Server offline';
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    let listening = false;
+    let thinking = false;
+    let speaking = false;
+    let muted = false;
+    let resumeAfterSpeak = false;
+    let finalTranscript = '';
+
+    const orb = document.getElementById('orb');
+    const orbHint = document.getElementById('orbHint');
+    const liveText = document.getElementById('liveText');
+    const chat = document.getElementById('chat');
+    const banner = document.getElementById('banner');
+    const handsFree = document.getElementById('handsFree');
+
+    if (!SpeechRecognition) {
+      document.getElementById('micNote').textContent = 'Mic requires Chrome or Edge';
+      orbHint.textContent = 'Use Microsoft Edge or Google Chrome for microphone input, or type below.';
+    } else {
+      document.getElementById('micNote').textContent = 'Mic ready (browser speech recognition)';
+    }
+
+    function addMsg(role, text) {
+      const el = document.createElement('div');
+      el.className = 'msg ' + role;
+      if (role !== 'system') {
+        const who = document.createElement('div');
+        who.className = 'who';
+        who.textContent = role === 'user' ? 'You' : 'J.A.R.V.I.S.';
+        el.appendChild(who);
+      }
+      const body = document.createElement('div');
+      body.textContent = text;
+      el.appendChild(body);
+      chat.appendChild(el);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    function updateOrb() {
+      orb.className = 'orb';
+      if (thinking) {
+        orb.classList.add('thinking');
+        orb.innerHTML = 'THINKING';
+        orbHint.textContent = 'Consulting AI...';
+      } else if (speaking) {
+        orb.classList.add('speaking');
+        orb.innerHTML = 'SPEAKING';
+        orbHint.textContent = 'Click Stop to interrupt.';
+      } else if (listening) {
+        orb.classList.add('listening');
+        orb.innerHTML = 'LISTENING';
+        orbHint.textContent = 'Speak now — pause briefly when done.';
+      } else {
+        orb.innerHTML = 'TAP TO<br>TALK';
+        orbHint.textContent = SpeechRecognition
+          ? 'Click the orb and ask J.A.R.V.I.S. anything.'
+          : 'Type a question below (or open in Chrome/Edge for mic).';
       }
     }
-    async function speak() {
-      const text = document.getElementById('text').value.trim();
+
+    function initRecognition() {
+      if (!SpeechRecognition) return null;
+      const r = new SpeechRecognition();
+      r.lang = 'en-US';
+      r.interimResults = true;
+      r.continuous = false;
+
+      r.onstart = () => {
+        listening = true;
+        finalTranscript = '';
+        liveText.textContent = '';
+        updateOrb();
+      };
+      r.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalTranscript += piece + ' ';
+          } else {
+            interim += piece;
+          }
+        }
+        liveText.textContent = (finalTranscript + interim).trim();
+      };
+      r.onerror = (event) => {
+        if (event.error === 'not-allowed') {
+          addMsg('system', 'Microphone access blocked. Allow microphone permission in your browser address bar.');
+          handsFree.checked = false;
+        } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+          addMsg('system', 'Mic error: ' + event.error);
+        }
+        listening = false;
+        updateOrb();
+      };
+      r.onend = () => {
+        listening = false;
+        const spoken = (finalTranscript || liveText.textContent).trim();
+        finalTranscript = '';
+        liveText.textContent = '';
+        updateOrb();
+        if (spoken && !thinking) {
+          askJarvis(spoken);
+        }
+      };
+      return r;
+    }
+
+    function toggleListen() {
+      if (speaking) {
+        stopSpeech();
+        return;
+      }
+      if (thinking) return;
+      if (!SpeechRecognition) {
+        addMsg('system', 'Open http://127.0.0.1:8787/ in Microsoft Edge or Google Chrome to use the microphone.');
+        return;
+      }
+      if (listening && recognition) {
+        recognition.stop();
+        return;
+      }
+      recognition = initRecognition();
+      try {
+        recognition.start();
+      } catch (e) {
+        addMsg('system', 'Could not start microphone: ' + e.message);
+      }
+    }
+
+    async function askJarvis(message) {
+      const text = message.trim();
       if (!text) return;
-      const r = await fetch('/speak', {
+      addMsg('user', text);
+      thinking = true;
+      updateOrb();
+      try {
+        const res = await fetch('/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: text, speak: true })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          addMsg('system', data.error || 'AI request failed.');
+          resumeAfterSpeak = false;
+        } else {
+          addMsg('assistant', data.reply);
+          if (handsFree.checked && !muted && data.queued) {
+            resumeAfterSpeak = true;
+          }
+        }
+      } catch (e) {
+        addMsg('system', 'Could not reach JARVIS backend: ' + e.message);
+      } finally {
+        thinking = false;
+        await refresh();
+        updateOrb();
+      }
+    }
+
+    function sendText() {
+      const el = document.getElementById('input');
+      const text = el.value.trim();
+      if (!text) return;
+      el.value = '';
+      askJarvis(text);
+    }
+
+    async function speakOnly() {
+      const el = document.getElementById('input');
+      const text = el.value.trim();
+      if (!text) return;
+      await fetch('/speak', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text })
       });
-      const d = await r.json();
-      document.getElementById('msg').textContent = d.queued ? 'Queued for speech.' : (d.reason || 'Nothing spoken.');
       refresh();
     }
+
     async function stopSpeech() {
+      resumeAfterSpeak = false;
+      if (listening && recognition) {
+        try { recognition.abort(); } catch (e) {}
+      }
       await fetch('/stop', { method: 'POST' });
-      document.getElementById('msg').textContent = 'Stopped.';
       refresh();
     }
+
     async function toggleMute() {
       await fetch('/mute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       refresh();
     }
+
+    async function clearChat() {
+      await fetch('/reset', { method: 'POST' });
+      chat.innerHTML = '';
+      addMsg('system', 'Conversation cleared.');
+    }
+
+    async function refresh() {
+      try {
+        const r = await fetch('/health');
+        const d = await r.json();
+        muted = !!d.muted;
+        const wasSpeaking = speaking;
+        speaking = !!(d.speaking || d.queue_size > 0);
+
+        const mp = document.getElementById('mutePill');
+        mp.textContent = muted ? 'Muted' : 'Voice ON';
+        mp.className = 'pill ' + (muted ? 'err' : 'ok');
+        document.getElementById('muteBtn').textContent = muted ? 'Unmute' : 'Mute';
+
+        const sp = document.getElementById('speakPill');
+        sp.textContent = speaking ? 'Speaking...' : 'Idle';
+        sp.className = 'pill ' + (speaking ? 'active' : '');
+
+        const ap = document.getElementById('aiPill');
+        const ai = d.ai || {};
+        if (ai.connected) {
+          ap.textContent = 'AI: ' + (ai.active_model || ai.provider);
+          ap.className = 'pill ok';
+          banner.style.display = 'none';
+        } else {
+          ap.textContent = 'AI: Offline';
+          ap.className = 'pill warn';
+          banner.style.display = 'block';
+          banner.innerHTML = 'No local AI brain detected yet. To talk with free unlimited AI, install Ollama and pull a model in PowerShell:<br>' +
+            '<code>winget install Ollama.Ollama</code> then <code>ollama pull llama3.2:3b</code> (fast) or <code>ollama pull qwen2.5:7b</code>.';
+        }
+
+        if (wasSpeaking && !speaking && resumeAfterSpeak && handsFree.checked && !thinking && !listening && SpeechRecognition) {
+          resumeAfterSpeak = false;
+          toggleListen();
+        } else {
+          updateOrb();
+        }
+      } catch (e) {
+        const ap = document.getElementById('aiPill');
+        ap.textContent = 'Server Offline';
+        ap.className = 'pill err';
+      }
+    }
+
+    addMsg('assistant', 'At your service, sir. Tap the orb and speak whenever you are ready.');
     refresh();
-    setInterval(refresh, 1200);
+    setInterval(refresh, 750);
   </script>
 </body>
 </html>
 """
+
+
+def load_dotenv_file(env_path: Path) -> None:
+    """Load simple KEY=VALUE lines from .env without overriding real environment vars."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
 
 
 def set_tts_enabled(toggle_file: Path, enabled: bool) -> None:
@@ -170,6 +603,166 @@ def get_windows_clipboard_text() -> str | None:
             kernel32.GlobalUnlock(handle)
     finally:
         user32.CloseClipboard()
+
+
+class AIBrain:
+    """Talks to free local Ollama or any OpenAI-compatible chat/completions endpoint."""
+
+    def __init__(
+        self,
+        provider: str,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    ) -> None:
+        self.provider = (provider or DEFAULT_AI_PROVIDER).strip().lower()
+        self.base_url = (base_url or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
+        self.configured_model = (model or "").strip()
+        self.api_key = (api_key or "").strip()
+        self.system_prompt = system_prompt
+        self._lock = threading.Lock()
+        self._history: list[dict[str, str]] = []
+        self._last_status_time = 0.0
+        self._cached_status: dict[str, Any] = {
+            "provider": self.provider,
+            "connected": False,
+            "active_model": self.configured_model or None,
+        }
+
+    def _ollama_origin(self) -> str:
+        parsed = urllib.parse.urlparse(self.base_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return "http://127.0.0.1:11434"
+
+    def _fetch_ollama_models(self, timeout: float = 1.0) -> list[str]:
+        url = f"{self._ollama_origin()}/api/tags"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = data.get("models") or []
+        names: list[str] = []
+        for item in models:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                names.append(item["name"])
+        return names
+
+    def _choose_ollama_model(self, available: list[str]) -> str | None:
+        if not available:
+            return None
+        if self.configured_model:
+            for name in available:
+                if name == self.configured_model or name.split(":", 1)[0] == self.configured_model:
+                    return name
+        return available[0]
+
+    def status(self, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force_refresh and (now - self._last_status_time) < 2.5:
+            return dict(self._cached_status)
+
+        if self.provider == "ollama":
+            try:
+                available = self._fetch_ollama_models(timeout=1.0)
+                active = self._choose_ollama_model(available)
+                st = {
+                    "provider": "ollama",
+                    "connected": bool(active),
+                    "active_model": active,
+                    "available_models": available,
+                    "base_url": self.base_url,
+                }
+            except Exception:
+                st = {
+                    "provider": "ollama",
+                    "connected": False,
+                    "active_model": self.configured_model or None,
+                    "available_models": [],
+                    "base_url": self.base_url,
+                }
+        else:
+            st = {
+                "provider": self.provider,
+                "connected": bool(self.api_key),
+                "active_model": self.configured_model or DEFAULT_OPENAI_MODEL,
+                "base_url": self.base_url,
+            }
+
+        self._last_status_time = now
+        self._cached_status = st
+        return dict(st)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._history.clear()
+
+    def ask(self, user_message: str) -> tuple[str, str]:
+        """Send a user turn to the AI backend and return (reply_text, model_used)."""
+        msg = user_message.strip()
+        if not msg:
+            raise ValueError("Message cannot be empty.")
+
+        if self.provider == "ollama":
+            st = self.status(force_refresh=True)
+            if not st.get("connected") or not st.get("active_model"):
+                raise RuntimeError(
+                    "Local AI (Ollama) is not running or has no model pulled yet. "
+                    "In PowerShell, install Ollama (winget install Ollama.Ollama) and run: "
+                    "ollama pull llama3.2:3b"
+                )
+            model = str(st["active_model"])
+        else:
+            if not self.api_key:
+                raise RuntimeError(
+                    f"AI_API_KEY is missing for provider '{self.provider}'. "
+                    "Set AI_PROVIDER=ollama to use free local AI, or add AI_API_KEY to C:\\kokoro\\.env."
+                )
+            model = self.configured_model or DEFAULT_OPENAI_MODEL
+
+        with self._lock:
+            messages = [{"role": "system", "content": self.system_prompt}]
+            messages.extend(self._history[-MAX_HISTORY_MESSAGES:])
+            messages.append({"role": "user", "content": msg})
+
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.6,
+            }
+        ).encode("utf-8")
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        url = f"{self.base_url}/chat/completions"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"AI backend HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Could not reach AI backend at {url}: {exc.reason}") from exc
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("AI backend returned no choices.")
+        reply_obj = choices[0].get("message") or {}
+        reply = str(reply_obj.get("content") or "").strip()
+        if not reply:
+            raise RuntimeError("AI backend returned an empty reply.")
+
+        with self._lock:
+            self._history.append({"role": "user", "content": msg})
+            self._history.append({"role": "assistant", "content": reply})
+            if len(self._history) > MAX_HISTORY_MESSAGES:
+                self._history = self._history[-MAX_HISTORY_MESSAGES:]
+
+        return reply, model
 
 
 class VoiceQueue:
@@ -217,10 +810,10 @@ class VoiceQueue:
         if self.speaker is not None:
             self.speaker.stop()
 
-    def status(self) -> dict[str, Any]:
+    def status(self, ai_status: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             speaking = self._speaking
-        return {
+        out: dict[str, Any] = {
             "status": "ok",
             "voice": self.voice,
             "muted": not is_tts_enabled(self.toggle_file),
@@ -228,6 +821,9 @@ class VoiceQueue:
             "queue_size": self._queue.qsize(),
             "dry_run": self.dry_run,
         }
+        if ai_status is not None:
+            out["ai"] = ai_status
+        return out
 
     def close(self) -> None:
         self._shutdown.set()
@@ -284,7 +880,11 @@ def clipboard_watcher(voice_queue: VoiceQueue, stop_event: threading.Event, inte
         stop_event.wait(interval)
 
 
-def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    voice_queue: VoiceQueue,
+    toggle_file: Path,
+    brain: AIBrain | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class VoiceHTTPHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -333,7 +933,8 @@ def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPReq
                 self.wfile.write(body)
                 return
             if path == "/health":
-                self._send_json(200, voice_queue.status())
+                ai_st = brain.status() if brain is not None else None
+                self._send_json(200, voice_queue.status(ai_status=ai_st))
                 return
             self._send_json(404, {"error": "Not found"})
 
@@ -343,6 +944,44 @@ def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPReq
                 raw = self._read_body()
             except ValueError as exc:
                 self._send_json(413, {"error": str(exc)})
+                return
+
+            if path == "/chat":
+                if brain is None:
+                    self._send_json(503, {"error": "AI brain is not enabled."})
+                    return
+                try:
+                    data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+                except json.JSONDecodeError:
+                    self._send_json(400, {"error": "Invalid JSON body"})
+                    return
+                if not isinstance(data, dict):
+                    self._send_json(400, {"error": "JSON object expected"})
+                    return
+                message = str(data.get("message") or data.get("text") or "").strip()
+                should_speak = bool(data.get("speak", True))
+                if not message:
+                    self._send_json(400, {"error": "message is required"})
+                    return
+                try:
+                    reply, model = brain.ask(message)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except RuntimeError as exc:
+                    self._send_json(503, {"error": str(exc)})
+                    return
+                queued = False
+                if should_speak:
+                    qres = voice_queue.enqueue(reply)
+                    queued = bool(qres.get("queued"))
+                self._send_json(200, {"reply": reply, "model": model, "queued": queued})
+                return
+
+            if path == "/reset":
+                if brain is not None:
+                    brain.reset()
+                self._send_json(200, {"reset": True})
                 return
 
             if path == "/speak":
@@ -370,12 +1009,13 @@ def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPReq
 
             if path == "/stop":
                 voice_queue.stop()
-                self._send_json(200, {"stopped": True, **voice_queue.status()})
+                ai_st = brain.status() if brain is not None else None
+                self._send_json(200, {"stopped": True, **voice_queue.status(ai_status=ai_st)})
                 return
 
             if path == "/mute":
                 currently_enabled = is_tts_enabled(toggle_file)
-                new_muted = currently_enabled  # default: toggle
+                new_muted = currently_enabled
                 if raw:
                     try:
                         data = json.loads(raw.decode("utf-8", errors="replace"))
@@ -387,7 +1027,8 @@ def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPReq
                 set_tts_enabled(toggle_file, not new_muted)
                 if new_muted:
                     voice_queue.stop()
-                self._send_json(200, voice_queue.status())
+                ai_st = brain.status() if brain is not None else None
+                self._send_json(200, voice_queue.status(ai_status=ai_st))
                 return
 
             self._send_json(404, {"error": "Not found"})
@@ -395,15 +1036,35 @@ def make_handler(voice_queue: VoiceQueue, toggle_file: Path) -> type[BaseHTTPReq
     return VoiceHTTPHandler
 
 
+def build_default_brain(
+    provider: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    api_key: str | None = None,
+) -> AIBrain:
+    prov = (provider or os.environ.get("AI_PROVIDER") or DEFAULT_AI_PROVIDER).strip().lower()
+    if prov == "ollama":
+        url = base_url or os.environ.get("AI_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+        mdl = model or os.environ.get("AI_MODEL") or DEFAULT_OLLAMA_MODEL
+    else:
+        url = base_url or os.environ.get("AI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+        mdl = model or os.environ.get("AI_MODEL") or DEFAULT_OPENAI_MODEL
+    key = api_key if api_key is not None else os.environ.get("AI_API_KEY", "")
+    return AIBrain(provider=prov, base_url=url, model=mdl, api_key=key)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Universal Kokoro TTS (bm_george) HTTP server and optional clipboard reader."
+        description="Local J.A.R.V.I.S. two-way voice assistant using Kokoro TTS (bm_george) + Ollama."
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port (default: 8787)")
     parser.add_argument("--lang", default=DEFAULT_LANG, help="Kokoro language code (default: b)")
     parser.add_argument("--voice", default=DEFAULT_VOICE, help="Kokoro voice ID (default: bm_george)")
     parser.add_argument("--speed", type=float, default=DEFAULT_SPEED, help="Speech speed multiplier (default: 1.0)")
+    parser.add_argument("--ai-provider", default=None, help="AI provider: ollama (default) or openai")
+    parser.add_argument("--ai-base-url", default=None, help="OpenAI-compatible base URL")
+    parser.add_argument("--ai-model", default=None, help="AI model name (auto-detects installed Ollama model)")
     parser.add_argument(
         "--toggle-file",
         type=Path,
@@ -416,10 +1077,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Also watch the Windows clipboard and speak newly copied text",
     )
     parser.add_argument(
-        "--say",
-        default=None,
-        help="Speak one message and exit",
+        "--open",
+        action="store_true",
+        help="Open the Voice Assistant UI in the default browser once ready",
     )
+    parser.add_argument("--say", default=None, help="Speak one message and exit")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -429,6 +1091,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv_file(Path(__file__).resolve().parent / ".env")
     args = parse_args(argv)
     ensure_toggle_file(args.toggle_file)
 
@@ -449,6 +1112,13 @@ def main(argv: list[str] | None = None) -> int:
             speaker.speak(cleaned, force=True)
         return 0
 
+    brain = build_default_brain(
+        provider=args.ai_provider,
+        base_url=args.ai_base_url,
+        model=args.ai_model,
+    )
+    ai_st = brain.status(force_refresh=True)
+
     voice_queue = VoiceQueue(
         toggle_file=args.toggle_file,
         voice=args.voice,
@@ -466,11 +1136,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         clip_thread.start()
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(voice_queue, args.toggle_file))
-    print(f"[JARVIS] Voice Console: http://{args.host}:{args.port}/", flush=True)
-    print(f"[JARVIS] HTTP API:      POST http://{args.host}:{args.port}/speak  {{\"text\": \"...\"}}", flush=True)
-    print(f"[JARVIS] Mute toggle:   {args.toggle_file}", flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(voice_queue, args.toggle_file, brain=brain))
+    url = f"http://{args.host}:{args.port}/"
+    print(f"[JARVIS] Open in Edge/Chrome: {url}", flush=True)
+    if ai_st.get("connected"):
+        print(f"[JARVIS] AI Brain: {ai_st['provider']} ({ai_st.get('active_model')})", flush=True)
+    else:
+        print("[JARVIS] AI Brain: Ollama not detected yet (install Ollama + run: ollama pull llama3.2:3b)", flush=True)
+    print(f"[JARVIS] Mute toggle: {args.toggle_file}", flush=True)
     print("[JARVIS] Ready. Press Ctrl+C to quit.", flush=True)
+
+    if args.open:
+        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
 
     try:
         server.serve_forever()
