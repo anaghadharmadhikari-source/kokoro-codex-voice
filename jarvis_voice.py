@@ -521,8 +521,8 @@ _CONTROL_HTML = """<!doctype html>
           ap.textContent = 'AI: Offline';
           ap.className = 'pill warn';
           banner.style.display = 'block';
-          banner.innerHTML = 'No local AI brain detected yet. To talk with free unlimited AI, install Ollama and pull a model in PowerShell:<br>' +
-            '<code>winget install Ollama.Ollama</code> then <code>ollama pull llama3.2:3b</code> (fast) or <code>ollama pull qwen2.5:7b</code>.';
+          banner.innerHTML = 'No AI brain connected yet. On a <strong>4 GB RAM</strong> PC, the fastest free option is a Groq or Gemini API key in <code>C:\\kokoro\\.env</code>.<br>' +
+            'Or for 100% offline tiny local AI: <code>winget install Ollama.Ollama</code> then <code>ollama pull qwen2.5:0.5b</code>.';
         }
 
         if (wasSpeaking && !speaking && resumeAfterSpeak && handsFree.checked && !thinking && !listening && SpeechRecognition) {
@@ -733,7 +733,10 @@ class AIBrain:
             }
         ).encode("utf-8")
 
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "jarvis-voice/1.0",
+        }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
